@@ -1,0 +1,147 @@
+#include "Elasticity.h"
+#include "reaction_force.h"   // <-- NEW
+
+void Elasticity::run()
+{
+    make_grid();
+    setup_system();
+    set_up_qph();
+
+    // --------------------------------------------------
+    // Load control
+    // --------------------------------------------------
+    double increment  = 0.0;
+    const double increment_small = 1.0e-5;
+    const double increment_large = 1.0e-3;
+
+    const double tol = 1.0e-1;
+
+    Vector<double> u_difference;
+    Vector<double> phi_difference;
+
+    const unsigned int n_steps = 200;
+    const unsigned int amr_frequency = 5;
+
+    // --------------------------------------------------
+    // Reaction force extractor (POSTPROCESSOR)
+    // --------------------------------------------------
+    ReactionForce<2> force_extractor(
+        fe,
+        phi_fe,
+        dof_handler,
+        phi_dof_handler,
+        top_boundary_id,
+        lambda,
+        mu
+    );
+
+    std::ofstream force_file("force_displacement.csv");
+    force_file << "Displacement,Force_X,Force_Y\n";
+
+    // --------------------------------------------------
+    // Load steps
+    // --------------------------------------------------
+    for (unsigned int step = 1; step <= n_steps; ++step)
+    {
+        // ---- Displacement increment
+        if (step <= 7)
+            increment += increment_large;
+        else
+            increment += increment_small;
+
+        const double boundary_value = increment;
+
+        std::cout << "\n====================================\n";
+        std::cout << "Load step " << step
+                  << " | displacement = " << boundary_value << "\n";
+
+        // --------------------------------------------------
+        // STAGGERED LOOP
+        // --------------------------------------------------
+        double err = 1.0;
+        unsigned int iter = 0;
+
+        while (err > tol)
+        {
+            ++iter;
+
+            // ---- Elasticity
+            u_assemble_system(boundary_value);
+            u_solve();
+            u_new_solution = u_solution;
+
+            // ---- Phase-field
+            phi_assemble_system();
+            phi_solve();
+            phi_new_solution = phi_solution;
+
+            // ---- Convergence
+            u_difference   = u_new_solution;
+            phi_difference = phi_new_solution;
+
+            u_difference   -= u_old_solution;
+            phi_difference -= phi_old_solution;
+
+            const double error_u =
+                u_difference.l2_norm() / u_new_solution.l2_norm();
+
+            const double error_phi =
+                phi_difference.l2_norm() / phi_new_solution.l2_norm();
+
+            err = std::max(error_u, error_phi);
+
+            std::cout << "  iter " << iter
+                      << " | error = " << err << std::endl;
+
+            u_old_solution   = u_new_solution;
+            phi_old_solution = phi_new_solution;
+        }
+
+        // --------------------------------------------------
+        // ACCEPT CONVERGED STEP
+        // --------------------------------------------------
+        u_solution   = u_new_solution;
+        phi_solution = phi_new_solution;
+
+        // --------------------------------------------------
+        // REACTION FORCE (ONLY HERE!)
+        // --------------------------------------------------
+        const Tensor<1,2> reaction_force =
+            force_extractor.compute(u_solution, phi_solution);
+
+        force_file << boundary_value << ","
+                   << reaction_force[0] << ","
+                   << reaction_force[1] << "\n";
+
+        std::cout << "Reaction force = ("
+                  << reaction_force[0] << ", "
+                  << reaction_force[1] << ")\n";
+
+        // --------------------------------------------------
+        // Update history variables
+        // --------------------------------------------------
+        update_qph();
+
+        // --------------------------------------------------
+        // Output
+        // --------------------------------------------------
+        output_results(
+            "/home/cmml_mtech1/dealii/examples/vijaya_source/output/solution_"
+            + std::to_string(step) + ".vtu");
+
+        // --------------------------------------------------
+        // AMR (SAFE ZONE)
+        // --------------------------------------------------
+        if (step % amr_frequency == 0)
+        {
+            std::cout << ">>> Performing AMR at step " << step << std::endl;
+
+            refine_mesh();
+
+            u_old_solution   = u_solution;
+            phi_old_solution = phi_solution;
+        }
+    }
+
+    force_file.close();
+}

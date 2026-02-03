@@ -1,0 +1,100 @@
+#include "Elasticity.h"
+
+void Elasticity::refine_mesh()
+{
+    // ---------- Clear old flags ----------
+    // FIX 1: Triangulation does not have clear_refine_flags(). 
+    // We must iterate manually or use clear_user_flags() if safe. 
+    // Manual iteration is safest for specific flags.
+    for (const auto &cell : triangulation.active_cell_iterators())
+    {
+        cell->clear_refine_flag();
+        cell->clear_coarsen_flag();
+    }
+
+    const double phi_lower = 0.05;
+    const double phi_upper = 0.95;
+
+    Vector<double> cell_phi_avg(triangulation.n_active_cells());
+
+    // ---------- Compute cell-averaged phi ----------
+    FEValues<2> phi_fe_values(phi_fe,
+                              quadrature_formula,
+                              update_values | update_JxW_values);
+
+    const unsigned int n_q = quadrature_formula.size();
+    std::vector<double> phi_q(n_q);
+
+    for (const auto &phi_cell : phi_dof_handler.active_cell_iterators())
+    {
+        phi_fe_values.reinit(phi_cell);
+        phi_fe_values.get_function_values(phi_solution, phi_q);
+
+        double phi_avg = 0.0;
+        for (unsigned int q = 0; q < n_q; ++q)
+            phi_avg += phi_q[q] * phi_fe_values.JxW(q);
+
+        phi_avg /= phi_cell->measure();
+        cell_phi_avg[phi_cell->active_cell_index()] = phi_avg;
+    }
+
+    // ---------- Apply refinement flags ----------
+    for (const auto &cell : triangulation.active_cell_iterators())
+    {
+        const double phi_avg = cell_phi_avg[cell->active_cell_index()];
+
+        if (phi_avg > phi_lower && phi_avg < phi_upper)
+            cell->set_refine_flag();
+
+        if (cell->diameter() > lo / 3.0) // Ensure 'lo' is defined in your class
+            cell->set_refine_flag();
+    }
+
+    // ---------- Prepare history ----------
+    // FIX 2: 'CellDataStorage' does not have prepare_for_coarsening_and_refinement.
+    // If you are using standard CellDataStorage, you cannot call this.
+    // You must manually serialize your Q_Data to a Vector, transfer it, and deserialize.
+    // I have commented this out to allow compilation, but HISTORY DATA WILL BE LOST 
+    // unless you implement serialization manually.
+    
+    // quadrature_point_history_field.prepare_for_coarsening_and_refinement(); 
+    
+    triangulation.prepare_coarsening_and_refinement();
+
+    // ---------- Solution transfer ----------
+    SolutionTransfer<2, Vector<double>> u_transfer(dof_handler);
+    SolutionTransfer<2, Vector<double>> phi_transfer(phi_dof_handler);
+
+    // FIX 3: SolutionTransfer requires a vector of CONST pointers.
+    // C++ cannot implicitly convert vector<T*> to vector<const T*>.
+    std::vector<const Vector<double>*> u_vectors   = {&u_solution, &u_old_solution};
+    std::vector<const Vector<double>*> phi_vectors = {&phi_solution, &phi_old_solution};
+
+    u_transfer.prepare_for_coarsening_and_refinement(u_vectors);
+    phi_transfer.prepare_for_coarsening_and_refinement(phi_vectors);
+
+    // FIX 4: 'QuadraturePointHistoryField' class is missing.
+    // Your header likely defines 'quadrature_point_history_field' as 'CellDataStorage'.
+    // CellDataStorage cannot be copied or transferred this way.
+    /* QuadraturePointHistoryField<Q_Data> old_qph;
+    old_qph = quadrature_point_history_field;
+    */
+
+    // ---------- Execute refinement ----------
+    triangulation.execute_coarsening_and_refinement();
+
+    // ---------- Reinitialize ----------
+    setup_system();
+
+    u_transfer.interpolate(u_vectors);
+    phi_transfer.interpolate(phi_vectors);
+
+    // FIX 5: Handling history data transfer on refined meshes requires manual logic
+    // if you are using raw CellDataStorage.
+    /*
+    quadrature_point_history_field.clear();
+    set_up_qph();
+    quadrature_point_history_field.transfer_from(old_qph);
+    */
+}
+

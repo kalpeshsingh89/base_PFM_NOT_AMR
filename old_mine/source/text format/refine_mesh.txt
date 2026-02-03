@@ -1,0 +1,180 @@
+#include "Elasticity.h"
+
+void Elasticity::refine_mesh()
+{
+    // ============================================================
+    // STEP 0: ENFORCE HANGING NODE CONSISTENCY (MANDATORY)
+    // ============================================================
+    {
+        AffineConstraints<double> c_u, c_phi;
+
+        DoFTools::make_hanging_node_constraints(dof_handler, c_u);
+        c_u.close();
+        c_u.distribute(u_solution);
+        c_u.distribute(u_new_solution);
+
+        DoFTools::make_hanging_node_constraints(phi_dof_handler, c_phi);
+        c_phi.close();
+        c_phi.distribute(phi_solution);
+        c_phi.distribute(phi_new_solution);
+    }
+
+    // ============================================================
+    // STEP 1: CLEAR OLD FLAGS
+    // ============================================================
+    triangulation.clear_user_flags();
+    for (auto &cell : triangulation.active_cell_iterators())
+    {
+        cell->clear_refine_flag();
+        cell->clear_coarsen_flag();
+    }
+
+    // ============================================================
+    // STEP 2: COMPUTE GLOBAL MAX H⁺ (PROPAGATION DRIVER)
+    // ============================================================
+    double H_max = 0.0;
+    for (const auto &cell : triangulation.active_cell_iterators())
+    {
+        const auto qph = quadrature_point_history_field.get_data(cell);
+        for (const auto &qp : qph)
+            H_max = std::max(H_max, qp->value_H);
+    }
+
+    // ============================================================
+    // STEP 3: FEVALUES FOR φ AND ∇φ
+    // ============================================================
+    FEValues<2> phi_fe_values(phi_fe,
+                              quadrature_formula,
+                              update_values | update_gradients);
+
+    const unsigned int n_q = quadrature_formula.size();
+    std::vector<double>      phi_q(n_q);
+    std::vector<Tensor<1,2>> grad_phi_q(n_q);
+
+    // ============================================================
+    // STEP 4: AMR PARAMETERS (PHYSICS-BASED)
+    // ============================================================
+    const double phi_low  = 0.15;
+    const double phi_high = 0.85;
+
+    const double grad_phi_threshold = 0.3 / lo;
+    const double H_cut              = 0.5 * H_max;
+
+    const double h_min = lo / 4.0;
+    const double h_max = lo / 3.0;
+
+    // ============================================================
+    // STEP 5: FRONT-TRACKING + PROPAGATION MARKING
+    // ============================================================
+    for (const auto &cell : phi_dof_handler.active_cell_iterators())
+    {
+        phi_fe_values.reinit(cell);
+        phi_fe_values.get_function_values(phi_solution, phi_q);
+        phi_fe_values.get_function_gradients(phi_solution, grad_phi_q);
+
+        bool in_band    = false;
+        bool near_front = false;
+
+        for (unsigned int q = 0; q < n_q; ++q)
+        {
+            if (phi_q[q] > phi_low && phi_q[q] < phi_high)
+                in_band = true;
+
+            if (grad_phi_q[q].norm() > grad_phi_threshold)
+                near_front = true;
+        }
+
+        // ---- H⁺ indicator (ahead of crack tip) ----
+        bool high_H = false;
+        if (H_max > 1e-14)
+        {
+            const auto qph = quadrature_point_history_field.get_data(cell);
+            for (const auto &qp : qph)
+                if (qp->value_H > H_cut)
+                {
+                    high_H = true;
+                    break;
+                }
+        }
+
+        const double h = cell->diameter();
+
+        // ---- FINAL AMR DECISION (OR logic) ----
+        if ((in_band || near_front || high_H) && h > h_max)
+            cell->set_refine_flag();
+
+        if (!(in_band || near_front || high_H) && h < 2.0 * h_max)
+            cell->set_coarsen_flag();
+
+        if (h <= h_min)
+            cell->clear_refine_flag();
+    }
+
+    // ============================================================
+    // STEP 6: PREPARE SOLUTION TRANSFER
+    // ============================================================
+    triangulation.prepare_coarsening_and_refinement();
+
+    SolutionTransfer<2, Vector<double>> u_transfer(dof_handler);
+    SolutionTransfer<2, Vector<double>> phi_transfer(phi_dof_handler);
+
+    std::vector<const Vector<double> *> u_in   = {&u_solution};
+    std::vector<const Vector<double> *> phi_in = {&phi_solution};
+
+    u_transfer.prepare_for_coarsening_and_refinement(u_in);
+    phi_transfer.prepare_for_coarsening_and_refinement(phi_in);
+
+    // ============================================================
+    // STEP 7: EXECUTE AMR
+    // ============================================================
+    triangulation.execute_coarsening_and_refinement();
+
+    // ============================================================
+    // STEP 8: REBUILD SYSTEM
+    // ============================================================
+    setup_system();
+
+    // ============================================================
+    // STEP 9: REINITIALIZE QPH STORAGE (CRITICAL)
+    // ============================================================
+    set_up_qph();   // MUST be here — prevents your crash
+
+    // ============================================================
+    // STEP 10: REBUILD CONSTRAINTS
+    // ============================================================
+    AffineConstraints<double> c_u, c_phi;
+
+    DoFTools::make_hanging_node_constraints(dof_handler, c_u);
+    c_u.close();
+
+    DoFTools::make_hanging_node_constraints(phi_dof_handler, c_phi);
+    c_phi.close();
+
+    // ============================================================
+    // STEP 11: INTERPOLATE SOLUTIONS
+    // ============================================================
+    Vector<double> u_tmp(dof_handler.n_dofs());
+    Vector<double> phi_tmp(phi_dof_handler.n_dofs());
+
+    std::vector<Vector<double> *> u_out   = {&u_tmp};
+    std::vector<Vector<double> *> phi_out = {&phi_tmp};
+
+    u_transfer.interpolate(u_out);
+    phi_transfer.interpolate(phi_out);
+
+    c_u.distribute(u_tmp);
+    c_phi.distribute(phi_tmp);
+
+    u_solution   = u_tmp;
+    phi_solution = phi_tmp;
+
+    // ============================================================
+    // STEP 12: SYNC STATE (DO NOT TOUCH H⁺)
+    // ============================================================
+    u_old_solution   = u_solution;
+    phi_old_solution = phi_solution;
+
+    std::cout << ">>> Front-tracking + H+ AMR complete | DoFs = "
+              << dof_handler.n_dofs() << std::endl;
+}
+

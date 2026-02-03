@@ -1,0 +1,13 @@
+build/
+cmake-build-*/
+*.o
+*.out
+*.log
+*.vtk
+*.pvtu
+*.vtu
+*.h5
+*.dat
+*.tmp
+*.swp
+

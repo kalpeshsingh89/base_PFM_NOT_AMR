@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/cmml_mtech1/dealii/examples/vijaya_source/1/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

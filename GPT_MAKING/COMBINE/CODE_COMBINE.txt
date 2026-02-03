@@ -1,0 +1,1444 @@
+//
+// Created by narasimhan-swaminathan on 4/1/25.
+//
+#include "Elasticity.h"
+void Elasticity::calculate_force(double disp)
+{
+    QGauss<1> face_quadrature_formula(fe.degree + 1);
+    FEFaceValues<2> fe_face_values(fe,
+                                   face_quadrature_formula,
+                                   update_values | update_gradients |
+                                   update_quadrature_points | update_JxW_values | update_normal_vectors);
+
+    FEFaceValues<2> phi_fe_face_values(phi_fe,
+                                   face_quadrature_formula,
+                                   update_values | update_gradients |
+                                   update_quadrature_points | update_JxW_values | update_normal_vectors);
+
+    FEValues<2> fe_values(fe,
+                          quadrature_formula,
+                          update_values | update_gradients | update_JxW_values);
+
+    FEValues<2> phi_fe_values(phi_fe,
+                              quadrature_formula,
+                              update_values | update_gradients | update_JxW_values);
+
+    const unsigned int n_q_f_points = face_quadrature_formula.size();
+    const FEValuesExtractors::Scalar u(0);
+    const FEValuesExtractors::Scalar v(1);
+    const FEValuesExtractors::Scalar phi(0);
+
+    std::vector<double> u_val(n_q_f_points);
+    std::vector<double> v_val(n_q_f_points);
+    std::vector<double> phi_val(n_q_f_points);
+
+    std::vector<Tensor<1,2>> u_grad(n_q_f_points);
+    std::vector<Tensor<1,2>> v_grad(n_q_f_points);
+    double force = 0;
+    for (const auto &cell:dof_handler.active_cell_iterators()) {
+        const DoFHandler<2>::active_cell_iterator cell2 = Triangulation<2>::active_cell_iterator(
+                cell)->as_dof_handler_iterator(phi_dof_handler);
+        fe_values.reinit(cell);
+        phi_fe_values.reinit(cell2);
+        for (unsigned int face_number = 0; face_number < GeometryInfo<2>::faces_per_cell; ++face_number) {
+            if (cell->face(face_number)->boundary_id() == top_boundary_id) {
+                fe_face_values.reinit(cell, face_number);
+                phi_fe_face_values.reinit(cell2, face_number);
+                fe_face_values[u].get_function_values(u_solution, u_val);
+                fe_face_values[v].get_function_values(u_solution, v_val);
+                phi_fe_face_values[phi].get_function_values(phi_solution, phi_val);
+                fe_face_values[u].get_function_gradients(u_solution, u_grad);
+                fe_face_values[v].get_function_gradients(u_solution, v_grad);
+                for (unsigned int q = 0; q < n_q_f_points; ++q) {
+                    double ux = u_grad[q][0];
+                    double uy = u_grad[q][1];
+                    double vx = v_grad[q][0];
+                    double vy = v_grad[q][1];
+                    double phi = phi_val[q];
+
+                    double exx = ux;
+                    double eyy = vy;
+                    double exy = 0.5 * (uy + vx);
+
+                    double sxy = 2 * mu * exy;
+                    double syy = lambda * (exx+ eyy) + 2 * mu * eyy;
+                    force += (sxy * fe_face_values.normal_vector(q)[0] +
+                              syy * fe_face_values.normal_vector(q)[1]) * fe_face_values.JxW(q);
+                }
+            }
+        }
+
+    }
+    applied_displacement= disp;
+    force_data = force;  
+}
+
+
+
+#include "Elasticity.h"
+
+void Elasticity::constraints_phi()
+{
+    std::cout << "Applying hybrid constraint (Psi+ < Psi-) ..." << std::endl;
+
+    FEValues<2> fe_values(fe,
+                          quadrature_formula,
+                          update_gradients | update_values | update_quadrature_points | update_JxW_values);
+
+    FEValues<2> phi_fe_values(phi_fe,
+                              quadrature_formula,
+                              update_values | update_quadrature_points);
+
+    const unsigned int n_q_points = quadrature_formula.size();
+
+    std::vector<double> gp_phi_new_solution(n_q_points);
+    std::vector<Tensor<1,2>> u_grad(n_q_points);
+    std::vector<Tensor<1,2>> v_grad(n_q_points);
+
+    FEValuesExtractors::Scalar ux(0);
+    FEValuesExtractors::Scalar uy(1);
+
+    // ---- Loop over cells ----
+    for (const auto &cell : dof_handler.active_cell_iterators()) {
+        const DoFHandler<2>::active_cell_iterator phi_cell =
+            Triangulation<2>::active_cell_iterator(cell)
+                ->as_dof_handler_iterator(phi_dof_handler);
+
+        fe_values.reinit(cell);
+        phi_fe_values.reinit(phi_cell);
+
+        phi_fe_values.get_function_values(phi_new_solution, gp_phi_new_solution);
+        fe_values[ux].get_function_gradients(u_new_solution, u_grad);
+        fe_values[uy].get_function_gradients(u_new_solution, v_grad);
+
+        std::vector<std::shared_ptr<Q_Data>> qp_data =
+            quadrature_point_history_field.get_data(phi_cell);
+
+        for (unsigned int q = 0; q < n_q_points; ++q)
+        {
+            qp_data[q]->phi_at_gauss = gp_phi_new_solution[q];
+
+            SymmetricTensor<2,2> strains;
+            strains[0][0] = u_grad[q][0];
+            strains[1][1] = v_grad[q][1];
+            strains[0][1] = strains[1][0] = 0.5*(u_grad[q][1] + v_grad[q][0]);
+
+
+            double tr_strain = trace(strains);
+
+            double Mac_tr_strain_plus  = (tr_strain > 0.0) ? tr_strain : 0.0;
+            double Mac_tr_strain_minus = (tr_strain < 0.0) ? tr_strain : 0.0;
+
+            std::array<double,2> Principal_Strains = eigenvalues(strains);
+
+            double Mac_principal_strain_1 = (Principal_Strains[0] > 0.0) ? Principal_Strains[0] : 0.0;
+            double Mac_principal_strain_2 = (Principal_Strains[1] > 0.0) ? Principal_Strains[1] : 0.0;
+
+            double Min_principal_strain_1 = (Principal_Strains[0] < 0.0) ? Principal_Strains[0] : 0.0;
+            double Min_principal_strain_2 = (Principal_Strains[1] < 0.0) ? Principal_Strains[1] : 0.0;
+
+            double tr_sqr_Mac_principal = std::pow(Mac_principal_strain_1, 2.0)
+                                        + std::pow(Mac_principal_strain_2, 2.0);
+
+            double tr_sqr_Min_principal = std::pow(Min_principal_strain_1, 2.0)
+                                        + std::pow(Min_principal_strain_2, 2.0);
+
+            double psi_plus  = 0.5 * lambda * std::pow(Mac_tr_strain_plus, 2.0)
+                                         + mu * tr_sqr_Mac_principal;
+
+            double psi_minus = 0.5 * lambda * std::pow(Mac_tr_strain_minus, 2.0)
+                                         + mu * tr_sqr_Min_principal;
+
+            if (psi_plus < psi_minus)
+            {
+
+                qp_data[q]->phi_at_gauss = 0;
+            }
+        }
+    }
+
+    // ---- Project modified φ(q) back to nodal φ field ----
+    AffineConstraints<double> phi_constraints;
+    phi_constraints.close();
+    MappingQ1<2> mapping;
+
+    //Vector<double> projected_phi(phi_dof_handler.n_dofs());
+    VectorTools::project(MappingQ1<2>(),
+                         phi_dof_handler,
+                         phi_constraints,
+                         quadrature_formula,
+                         [&](const typename DoFHandler<2>::active_cell_iterator &cell,
+                             const unsigned int q) -> double
+                         {
+                             const auto qp_data = quadrature_point_history_field.get_data(cell);
+                             return qp_data[q]->phi_at_gauss;
+                         },
+                         projected_phi);
+
+    phi_new_solution = projected_phi;
+
+
+
+    std::cout << "Constraint application complete.\n";
+}
+/**
+* This class is the constructor for the Step6 class
+*/
+
+#include "Elasticity.h"
+
+Elasticity::Elasticity()   // Constructor for initializing the objects
+        :dof_handler(triangulation)
+        ,phi_dof_handler(triangulation)
+        ,fe(FE_Q<2>(1),2)
+        ,phi_fe(FE_Q<2>(1),1)
+        //, E(2.0e5)
+        //, nu(0.3)
+        , lambda (121.1538) // kN/mm^2
+        , mu (80.7692)
+        , Gc (2.7e-3)
+        , lo (0.0075)
+        ,top_boundary_id(2)
+        , quadrature_formula(fe.degree + 1)
+
+{}
+
+#include "allheaders.h"
+#include "Elasticity.h"
+
+int main()
+
+{
+ 
+
+    Elasticity elasticity;
+    elasticity.run();
+
+    return 0;
+}
+
+#include "Elasticity.h"
+
+
+double
+Elasticity::H_plus (const SymmetricTensor<2, 2> &strain)
+{
+    double Mac_tr_strain, Mac_first_principal_strain,
+        Mac_second_principal_strain,
+        tr_sqr_Mac_Principal_strain;
+
+    const double tr_strain = trace (strain);
+
+    Mac_tr_strain = tr_strain >0 ? tr_strain : 0;
+    const std::array<double, 2> Principal_strains = eigenvalues (strain);
+
+    Mac_first_principal_strain = (Principal_strains[0] > 0) ? Principal_strains[0] : 0;
+    Mac_second_principal_strain = (Principal_strains[1] > 0) ? Principal_strains[1] : 0;
+
+
+    tr_sqr_Mac_Principal_strain = pow (Mac_first_principal_strain, 2)
+        + pow (Mac_second_principal_strain, 2);
+
+    double H_plus_val;
+    H_plus_val = 0.5 * lambda * pow (Mac_tr_strain, 2)
+        + mu  * tr_sqr_Mac_Principal_strain;
+    return H_plus_val;
+}
+
+
+#include "Elasticity.h"
+
+void Elasticity::make_grid()
+{
+
+    GridIn<2> gridin;
+    gridin.attach_triangulation(triangulation);
+    std::ifstream f("/home/cmml_mtech1/dealii/examples/vijaya_source/1/mesh/geometry.msh");
+    gridin.read_msh(f);
+    //triangulation.refine_global(1);
+    std::cout << "Number of active cells: " << triangulation.n_active_cells() << std::endl;
+}
+
+
+
+#include "stress_post_processor.h"
+#include "strain_post_processor.h"
+#include "sed_data_post_processor.h"
+#include "vector_post_processor.h"
+
+#include "Elasticity.h"
+
+
+void Elasticity::output_results(const std::string &filename) const
+{
+
+    StressPostProcessor stress_tensor;
+    StrainPostProcessor strain_tensor;
+    SEDDataPostProcessor sed_data_post_processor;
+    VectorPostProcessor solution1;
+
+    Vector<double> cell_id_averaged(triangulation.n_active_cells());
+    // ///Calculate the strain energy density average per cell and print out
+    // for (auto &cell: triangulation.active_cell_iterators())
+    // {
+    //     double sed = 0;
+    //     for (unsigned int q = 0;q<quadrature_formula.size();++q)
+    //         sed+= reinterpret_cast<history*>(cell->user_pointer())[q].history_variable;
+    //
+    //     cell_id_averaged(cell->active_cell_index()) = sed/quadrature_formula.size();
+    // }
+
+
+   // std::cout << "output  for u is started" << std::endl;
+
+    DataOut<2> data_out;
+
+    data_out.attach_dof_handler(dof_handler);
+
+    data_out.add_data_vector(cell_id_averaged,"Averaged_strain_energy_density");
+
+    std::vector<DataComponentInterpretation::DataComponentInterpretation>
+            interpretation (2,DataComponentInterpretation::component_is_part_of_vector);
+
+    std::vector<std::string> u_solution_names;
+    u_solution_names.emplace_back("x_displacement");
+    u_solution_names.emplace_back("y_displacement");
+
+    data_out.add_data_vector(dof_handler, u_solution, u_solution_names, interpretation); //For outputting the u_solution
+
+    data_out.add_data_vector(phi_dof_handler, phi_solution, "PhaseField");
+
+    data_out.add_data_vector(u_solution,stress_tensor);
+    data_out.add_data_vector(u_solution,strain_tensor);
+    data_out.add_data_vector(u_solution,sed_data_post_processor);
+    data_out.add_data_vector(u_solution,solution1);
+
+    data_out.build_patches();
+    std::ofstream output(filename);
+    data_out.write_vtu(output);
+
+   // std::cout << "output  for u is finished" << std::endl;
+}
+
+
+
+#include "Elasticity.h"
+
+
+void Elasticity::phi_assemble_system()
+{
+    std::cout << "Assembling for phi is started" << std::endl;
+    phi_system_matrix = 0;
+    phi_system_rhs = 0;
+
+    //QGauss<2> quadrature_formula(fe.degree + 1);
+
+
+    FEValues<2> phi_fe_values(phi_fe,
+                          quadrature_formula,
+                          update_values | update_gradients | update_JxW_values | update_quadrature_points);
+
+    FEValues<2> fe_values(fe,
+                          quadrature_formula,
+                          update_values | update_gradients | update_JxW_values | update_quadrature_points);
+
+
+    const unsigned int n_q_points = quadrature_formula.size();
+    const unsigned int dofs_per_cell = phi_fe.n_dofs_per_cell();
+
+    FullMatrix<double> cell_matrix(dofs_per_cell, dofs_per_cell);
+    Vector<double>     cell_rhs(dofs_per_cell);
+
+    std::vector<types::global_dof_index> local_dof_indices(dofs_per_cell);
+
+    // Storing strain tensor for all Gauss points of a cell in vector strain_values.
+    std::vector<SymmetricTensor<2, 2>> strain_values (n_q_points);
+
+    for (const auto &cell : phi_dof_handler.active_cell_iterators())
+    {
+
+        // Find corresponding elastic cell (same triangulation, different DoFHandler)
+        const DoFHandler<2>::active_cell_iterator u_cell =
+            Triangulation<2>::active_cell_iterator(cell)
+                ->as_dof_handler_iterator(dof_handler);
+
+        phi_fe_values.reinit(cell);
+        fe_values.reinit(u_cell);
+
+
+        const FEValuesExtractors::Vector displacements(0);
+        // Get strain values at quadrature points from u_new_solution and store in strain_values and pass these
+        // as input to
+        // the H_plus function
+        fe_values[displacements].get_function_symmetric_gradients(
+            u_new_solution, strain_values);
+
+        // Get quadrature point history
+        std::vector<std::shared_ptr<Q_Data>> qpdH =
+         quadrature_point_history_field.get_data(cell);
+
+
+        cell_matrix = 0;
+        cell_rhs    = 0;
+
+        for (const unsigned int q_index : phi_fe_values.quadrature_point_indices())
+        {
+
+            // Compute positive strain energy
+            double H_call = H_plus(strain_values[q_index]);
+
+            // Update history (irreversibility)
+            const double H = std::max(H_call, qpdH[q_index]->value_H);
+            qpdH[q_index]->value_H_new = H;
+
+            for (const unsigned int i : phi_fe_values.dof_indices())
+            {
+                auto N_v_i = phi_fe_values.shape_value(i, q_index);
+                auto grad_N_v_i = phi_fe_values.shape_grad(i, q_index);
+
+                cell_rhs(i) += (2*lo/Gc*H*N_v_i)*phi_fe_values.JxW(q_index);
+
+               for (const unsigned int j : phi_fe_values.dof_indices())
+                {
+                   auto N_phi_j = phi_fe_values.shape_value(j, q_index);
+                   auto grad_N_phi_j = phi_fe_values.shape_grad(j, q_index);
+                    
+
+                   cell_matrix(i, j) += ( (lo*lo*grad_N_v_i*grad_N_phi_j) + (1 + (2*H*lo)/Gc) * (N_v_i*N_phi_j) ) * phi_fe_values.JxW(q_index);
+                }
+            }
+        }
+        cell->get_dof_indices(local_dof_indices);
+
+        for (const unsigned int i : phi_fe_values.dof_indices())
+            for (const unsigned int j : phi_fe_values.dof_indices())
+                phi_system_matrix.add(local_dof_indices[i],
+                                  local_dof_indices[j],
+                                  cell_matrix(i, j));
+
+        for (const unsigned int i : phi_fe_values.dof_indices())
+            phi_system_rhs(local_dof_indices[i]) += cell_rhs(i); 
+    }
+
+
+
+   std::map<types::global_dof_index, double> boundary_values;
+
+// Keeping the value of phi as 1 on crack surface (boundary indicator 3) and remaining boundaries will have zero neuman
+    //std::cout << "Applying boundary conditions for phi is started" << std::endl;
+
+    VectorTools::interpolate_boundary_values(phi_dof_handler,
+                                             4,
+                                             Functions::ConstantFunction<2>(1,1), 
+                                             boundary_values
+                                             ); //A mask that indicates which components of the solution vector should have the boundary condition applied
+    MatrixTools::apply_boundary_values(boundary_values,
+                                       phi_system_matrix,
+                                       phi_solution,
+                                       phi_system_rhs);
+
+    //std::cout << "Applying boundary conditions for phi is finished" << std::endl;
+
+//    std::cout << "Assembling for phi is finished" << std::endl; 
+
+}
+
+
+
+
+#include "Elasticity.h"
+void Elasticity::constraints_phi()
+{
+
+    FEValues<2> fe_values(fe,
+                          quadrature_formula,
+                          update_values | update_gradients |
+                          update_quadrature_points | update_JxW_values);
+	 FEValues<2> phi_fe_values(phi_fe,
+                          quadrature_formula,
+                          update_values | update_gradients | update_JxW_values);
+
+
+    const unsigned int dofs_per_cell = fe.n_dofs_per_cell();
+	const unsigned int phi_dofs_per_cell = phi_fe.n_dofs_per_cell();
+
+    const unsigned int n_q_points    = quadrature_formula.size();
+
+    std::vector<Tensor<1,2>> u_grad(n_q_points); // we are forming a vector (vertical array) whose elements are vector i.e. ux,x ux,y
+    std::vector<Tensor<1,2>> v_grad(n_q_points); // Every element of the vector (vertical array) is a vector (2 components)
+
+
+    FEValuesExtractors::Scalar u(0);
+    FEValuesExtractors::Scalar v(1);
+	std::vector<types::global_dof_index> local_dof_indices(phi_dofs_per_cell);
+    SymmetricTensor<2,2> strains;
+   for (const auto &cell : dof_handler.active_cell_iterators())
+    {
+		//double strain_energy_density_plus = 0;
+		double strain_energy_density_plus = 0;
+   		double strain_energy_density_minus = 0;
+        fe_values.reinit(cell);
+        history *local_quadrature_points_history = reinterpret_cast<history *>(cell->user_pointer());
+
+        fe_values[u].get_function_gradients(u_new_solution, u_grad);
+        fe_values[v].get_function_gradients(u_new_solution, v_grad);
+
+        for (unsigned int q = 0; q < n_q_points; ++q)
+		{
+
+		    double exx = u_grad[q][0];
+		    double eyy = v_grad[q][1];
+		    double exy = 0.5 * (u_grad[q][1] + v_grad[q][0]);
+
+
+		    strains[0][0] = exx;
+		    strains[0][1] = exy;
+		    strains[1][0] = exy;
+		    strains[1][1] = eyy;
+
+		    // Trace of strain (tr(ϵ) = ε_xx + ε_yy)
+		    double tr_strain = trace(strains);
+
+		    // Macaulay brackets for trace (tensile/compressive parts)
+		    double Mac_tr_strain_plus  = tr_strain > 0 ? tr_strain : 0;  // ⟨tr(ϵ)⟩₊
+		    double Mac_tr_strain_minus = tr_strain < 0 ? tr_strain : 0;  // ⟨tr(ϵ)⟩₋
+
+		    // Principal strains (2D eigenvalues)
+		    std::array<double, 2> Principal_Strains = eigenvalues(strains);
+
+		    // Macaulay brackets for principal strains (tensile parts)
+		    double Mac_principal_strain_1 = (Principal_Strains[0] > 0) ? Principal_Strains[0] : 0;
+		    double Mac_principal_strain_2 = (Principal_Strains[1] > 0) ? Principal_Strains[1] : 0;
+
+		    // Negative parts of principal strains (compressive parts)
+		    double Min_principal_strain_1 = (Principal_Strains[0] < 0) ? Principal_Strains[0] : 0;
+		    double Min_principal_strain_2 = (Principal_Strains[1] < 0) ? Principal_Strains[1] : 0;
+
+		    // Sum of squared principal strains (for tr(ϵ²))
+		    double tr_sqr_Mac_principal = std::pow(Mac_principal_strain_1, 2)
+			                       + std::pow(Mac_principal_strain_2, 2);
+
+		    double tr_sqr_Min_principal = std::pow(Min_principal_strain_1, 2)
+			                       + std::pow(Min_principal_strain_2, 2);
+
+		    // Tensile energy density (ψ₀⁺)
+		    strain_energy_density_plus += 0.5 * lambda * std::pow(Mac_tr_strain_plus, 2)
+			                             + mu * tr_sqr_Mac_principal;
+
+		    // Compressive energy density (ψ₀⁻)
+		     strain_energy_density_minus += 0.5 * lambda * std::pow(Mac_tr_strain_minus, 2)
+			                              + mu * tr_sqr_Min_principal;
+
+
+        }
+   	if (strain_energy_density_plus < strain_energy_density_minus)
+   	{
+   		// Loop over local dofs for damage and set φ = 0
+   		for (unsigned int i = 0; i < phi_dofs_per_cell; ++i)
+   		{
+   			int global_index = local_dof_indices[i];
+   			phi_new_solution[global_index] = 0.0;
+   		}
+   	}
+
+    }
+}
+
+
+
+
+
+//#include "stress_post_processor.h"
+//#include "sed_data_post_processor.h"
+//#include "vector_post_processor.h"
+
+#include "Elasticity.h"
+
+
+void Elasticity::phi_output_results(const std::string &filename) const
+{
+    std::cout << "output  for phi is started" << std::endl;
+
+    DataOut<2> data_out;
+    data_out.attach_dof_handler(phi_dof_handler);
+    data_out.add_data_vector(phi_solution, "phi_solution");
+    data_out.build_patches();
+    std::ofstream output(filename);
+    data_out.write_vtu(output);
+
+    std::cout << "output  for phi is finished" << std::endl;
+}
+
+
+
+#include "Elasticity.h"
+
+
+void Elasticity::phi_solve()
+{
+    std::cout << "Solving for phi is started" << std::endl;
+    SolverControl            solver_control(100000, 1e-6 * phi_system_rhs.l2_norm());
+  SolverCG<Vector<double>> solver(solver_control);
+  solver.solve(phi_system_matrix, phi_solution, phi_system_rhs, PreconditionIdentity());
+
+    std::cout << solver_control.last_step()
+           << " CG iterations needed to obtain convergence." << std::endl;
+  // If it doesn't work out try below solver
+    
+  /*  SparseDirectUMFPACK A_direct;
+    A_direct.initialize(system_matrix);
+    A_direct.vmult(solution, system_rhs); */
+    std::cout << "Solving for phi is finished" << std::endl;
+    
+}
+
+#include "Elasticity.h"
+
+void Elasticity::refine_mesh()
+{
+    // ============================================================
+    // STEP 0: SANITIZE COARSE SOLUTIONS (ABSOLUTELY REQUIRED)
+    // ============================================================
+    // Hanging node violations will crash SolutionTransfer.
+    {
+        AffineConstraints<double> old_constraints;
+        old_constraints.clear();
+        DoFTools::make_hanging_node_constraints(dof_handler, old_constraints);
+        old_constraints.close();
+        old_constraints.distribute(u_solution);
+
+        AffineConstraints<double> old_phi_constraints;
+        old_phi_constraints.clear();
+        DoFTools::make_hanging_node_constraints(phi_dof_handler, old_phi_constraints);
+        old_phi_constraints.close();
+        old_phi_constraints.distribute(phi_solution);
+    }
+
+    // ============================================================
+    // STEP 1: CLEAR OLD FLAGS
+    // ============================================================
+    triangulation.clear_user_flags();
+    for (auto &cell : triangulation.active_cell_iterators())
+    {
+        cell->clear_refine_flag();
+        cell->clear_coarsen_flag();
+    }
+
+    // ============================================================
+    // STEP 2: FRONT-TRACKING PARAMETERS (DO NOT TUNE RANDOMLY)
+    // ============================================================
+    const double phi_low  = 0.15;
+    const double phi_high = 0.85;
+
+    const double grad_phi_threshold = 0.8 / lo;   // crack front indicator
+    const double h_max = lo / 3.0;                // resolution rule
+
+    // ============================================================
+    // STEP 3: FEValues FOR φ AND ∇φ
+    // ============================================================
+    FEValues<2> phi_fe_values(phi_fe,
+                              quadrature_formula,
+                              update_values | update_gradients);
+
+    const unsigned int n_q = quadrature_formula.size();
+    std::vector<double>        phi_q(n_q);
+    std::vector<Tensor<1, 2>>  grad_phi_q(n_q);
+
+    // ============================================================
+    // STEP 4: FRONT-TRACKING MARKING LOOP (CORE LOGIC)
+    // ============================================================
+    for (const auto &cell : phi_dof_handler.active_cell_iterators())
+    {
+        phi_fe_values.reinit(cell);
+        phi_fe_values.get_function_values(phi_solution, phi_q);
+        phi_fe_values.get_function_gradients(phi_solution, grad_phi_q);
+
+        bool near_front = false;
+        bool in_band    = false;
+
+        for (unsigned int q = 0; q < n_q; ++q)
+        {
+            if (grad_phi_q[q].norm() > grad_phi_threshold)
+                near_front = true;
+
+            if (phi_q[q] > phi_low && phi_q[q] < phi_high)
+                in_band = true;
+        }
+
+        const double h = cell->diameter();
+
+        // ---------------- FRONT-TRACKING DECISION ----------------
+        if ((near_front || in_band) && h > h_max)
+            cell->set_refine_flag();
+
+        else if (!near_front && !in_band && h < 2.0 * h_max)
+            cell->set_coarsen_flag();
+    }
+
+    // ============================================================
+    // STEP 5: PREPARE SolutionTransfer
+    // ============================================================
+    triangulation.prepare_coarsening_and_refinement();
+
+    SolutionTransfer<2, Vector<double>> u_transfer(dof_handler);
+    SolutionTransfer<2, Vector<double>> phi_transfer(phi_dof_handler);
+
+    std::vector<const Vector<double> *> u_in   = {&u_solution};
+    std::vector<const Vector<double> *> phi_in = {&phi_solution};
+
+    u_transfer.prepare_for_coarsening_and_refinement(u_in);
+    phi_transfer.prepare_for_coarsening_and_refinement(phi_in);
+
+    // ============================================================
+    // STEP 6: EXECUTE REFINEMENT
+    // ============================================================
+    triangulation.execute_coarsening_and_refinement();
+
+    // ============================================================
+    // STEP 7: REBUILD DoFs AND MATRICES
+    // ============================================================
+    setup_system();
+
+    // ============================================================
+    // STEP 8: REBUILD CONSTRAINTS ON NEW MESH
+    // ============================================================
+    AffineConstraints<double> constraints;
+    AffineConstraints<double> phi_constraints;
+
+    constraints.clear();
+    DoFTools::make_hanging_node_constraints(dof_handler, constraints);
+    constraints.close();
+
+    phi_constraints.clear();
+    DoFTools::make_hanging_node_constraints(phi_dof_handler, phi_constraints);
+    phi_constraints.close();
+
+    // ============================================================
+    // STEP 9: INTERPOLATE SOLUTIONS
+    // ============================================================
+    Vector<double> u_temp(dof_handler.n_dofs());
+    Vector<double> phi_temp(phi_dof_handler.n_dofs());
+
+    std::vector<Vector<double> *> u_out   = {&u_temp};
+    std::vector<Vector<double> *> phi_out = {&phi_temp};
+
+    u_transfer.interpolate(u_out);
+    phi_transfer.interpolate(phi_out);
+
+    constraints.distribute(u_temp);
+    phi_constraints.distribute(phi_temp);
+
+    u_solution   = u_temp;
+    phi_solution = phi_temp;
+
+    // ============================================================
+    // STEP 10: RESET QUADRATURE POINT HISTORY (MANDATORY)
+    // ============================================================
+    set_up_qph();
+
+    u_old_solution   = u_solution;
+    phi_old_solution = phi_solution;
+
+    std::cout << ">>> Front-tracking AMR complete. DoFs = "
+              << dof_handler.n_dofs() << std::endl;
+}
+#include "Elasticity.h"
+
+void Elasticity::run()
+{
+    make_grid();
+    setup_system();
+    set_up_qph();
+
+    double increment  = 0.0;
+    double increment1 = 1.0e-5;
+    double increment3 = 1.0e-3;
+
+    double tol = 1.0e-1;
+
+    Vector<double> u_difference;
+    Vector<double> phi_difference;
+
+    const unsigned int n_steps        = 1000;
+    const unsigned int amr_frequency  = 5;        // refine every 5 steps
+    const unsigned int amr_stop_step  = 30;       // stop AMR before cracking
+
+    std::ofstream file("force_displacement.txt");
+    file << "Displacement\tForce\n";
+
+    for (unsigned int i = 1; i <= n_steps; ++i)
+    {
+        // ---------------- Load increment ----------------
+        if (i <= 7)
+            increment += increment3;
+        else
+            increment += increment1;
+
+        const double boundary_value = increment;
+
+        std::cout << "\nLoad step " << i
+                  << ", displacement = " << boundary_value << std::endl;
+
+        // ---------------- Staggered loop ----------------
+        double err = 1.0;
+        unsigned int iter = 0;
+
+        while (err > tol)
+        {
+            ++iter;
+
+            // ---- Solve elasticity ----
+            u_assemble_system(boundary_value);
+            u_solve();
+            u_new_solution = u_solution;
+
+            // ---- Solve phase-field ----
+            phi_assemble_system();
+            phi_solve();
+            phi_new_solution = phi_solution;
+
+            // ---- Convergence check ----
+            u_difference   = u_new_solution;
+            phi_difference = phi_new_solution;
+
+            u_difference   -= u_old_solution;
+            phi_difference -= phi_old_solution;
+
+            const double error_u =
+                u_difference.l2_norm() / u_new_solution.l2_norm();
+            const double error_phi =
+                phi_difference.l2_norm() / phi_new_solution.l2_norm();
+
+            err = std::max(error_u, error_phi);
+
+            std::cout << "  iter " << iter
+                      << " | error = " << err << std::endl;
+
+            // ---- Update old solutions ----
+            u_old_solution   = u_new_solution;
+            phi_old_solution = phi_new_solution;
+        }
+
+        // ---------------- Accept step ----------------
+        u_solution   = u_new_solution;
+        phi_solution = phi_new_solution;
+
+        calculate_force(boundary_value);
+        update_qph();
+
+        file << boundary_value << "\t" << force_data << "\n";
+
+        output_results(
+            "/home/cmml_mtech1/dealii/examples/vijaya_source/output/solution_"
+            + std::to_string(i) + ".vtu");
+
+        // ---------------- AMR (SAFE ZONE) ----------------
+        if (i % amr_frequency == 0 && i <= amr_stop_step)
+        {
+            std::cout << ">>> Performing AMR at step " << i << std::endl;
+
+            refine_mesh();
+
+            // IMPORTANT: old solutions must remain consistent
+            u_old_solution   = u_solution;
+            phi_old_solution = phi_solution;
+        }
+    }
+
+    file.close();
+}
+//
+// Created by vijay on 25/2/25.
+//
+
+#include "sed_data_post_processor.h"
+SEDDataPostProcessor::SEDDataPostProcessor():
+    DataPostprocessorScalar<2> ("sed_data_post_processor", update_gradients|update_values)
+
+{}
+
+void SEDDataPostProcessor::evaluate_vector_field (const DataPostprocessorInputs::Vector<2> &inputs, std::vector<Vector<double>> &computed_quantities) const
+
+{
+
+    Assert(computed_quantities.size() == inputs.solution_gradients.size(),
+           ExcDimensionMismatch(computed_quantities.size(), inputs.solution_gradients.size()));
+
+    for (unsigned int p = 0; p < inputs.solution_gradients.size(); ++p)
+
+    {
+
+        double dux_dx = inputs.solution_gradients[p][0][0]; //  dux_dx = dux/dx --> derivative of ux with respect to x
+        double dux_dy = inputs.solution_gradients[p][0][1];
+        double duy_dx = inputs.solution_gradients[p][1][0];
+        double duy_dy = inputs.solution_gradients[p][1][1];
+
+        double exx = dux_dx;
+        double eyy = duy_dy;
+        double exy = 0.5*(dux_dy+duy_dx);
+
+        double sxx = lambda*(dux_dx+duy_dy) + mu*(dux_dx+dux_dx);
+        double sxy = mu*(dux_dy + duy_dx);
+        double syy = lambda*(dux_dx+duy_dy) + mu*(duy_dy+duy_dy);
+
+        computed_quantities[p](0) = 0.5*sxx*exx + 0.5*syy*eyy + sxy*exy; 
+
+    }
+
+}
+
+//
+// Created by vijay on 23/2/25.
+//
+
+#include "Elasticity.h"
+
+void Elasticity::set_up_qph()
+{
+    for (const auto &cell : triangulation.active_cell_iterators())
+    {
+        quadrature_point_history_field.initialize(cell, quadrature_formula.size());
+    }
+
+    for (const auto &cell : triangulation.active_cell_iterators())
+    {
+        const std::vector<std::shared_ptr<Q_Data>> qp_data =
+            quadrature_point_history_field.get_data(cell);
+
+        for (unsigned int q = 0; q < qp_data.size(); ++q)
+        {
+            qp_data[q]->value_H        = 0.0;
+            qp_data[q]->value_H_new    = 0.0;
+            //lqp_data[q]->phi_at_gauss   = 0.0;
+        }
+    }
+}
+
+
+#include "Elasticity.h"
+
+
+void Elasticity::setup_system()
+{
+
+    dof_handler.distribute_dofs(fe);
+    phi_dof_handler.distribute_dofs(phi_fe);
+    std::cout << "Number of degrees of freedom: " << dof_handler.n_dofs()
+              << std::endl;
+
+    DynamicSparsityPattern dsp(dof_handler.n_dofs());
+    DynamicSparsityPattern phi_dsp(phi_dof_handler.n_dofs());
+
+    DoFTools::make_sparsity_pattern(dof_handler, dsp);
+    DoFTools::make_sparsity_pattern(phi_dof_handler, phi_dsp);
+    sparsity_pattern.copy_from(dsp);
+    phi_sparsity_pattern.copy_from(phi_dsp);
+
+// Reinitialization of variables of solving u
+
+    u_system_matrix.reinit(sparsity_pattern);
+    u_solution.reinit(dof_handler.n_dofs());
+    u_new_solution.reinit(dof_handler.n_dofs());
+    u_old_solution.reinit(dof_handler.n_dofs());
+    u_system_rhs.reinit(dof_handler.n_dofs());
+
+// Reinitialization of variables of solving phi
+
+    phi_system_matrix.reinit(phi_sparsity_pattern);
+    phi_solution.reinit(phi_dof_handler.n_dofs());
+    phi_new_solution.reinit(phi_dof_handler.n_dofs());
+    phi_old_solution.reinit(phi_dof_handler.n_dofs());
+    projected_phi.reinit(phi_dof_handler.n_dofs());
+    phi_system_rhs.reinit(phi_dof_handler.n_dofs());
+
+
+    ux_disp.reinit(dof_handler.n_dofs());
+    uy_disp.reinit(dof_handler.n_dofs());
+
+}
+
+//
+// Created by vijay on 6/3/25.
+//
+
+#include "strain_post_processor.h"
+
+StrainPostProcessor::StrainPostProcessor()
+    :
+    DataPostprocessorTensor<2>("strain_tensor",update_gradients|update_values)
+{ }
+
+void StrainPostProcessor::evaluate_vector_field(const DataPostprocessorInputs::Vector<2> &inputs,
+                                                            std::vector<Vector<double> > &computed_quantities) const
+{
+    Assert(computed_quantities.size() == inputs.solution_gradients.size(),
+        ExcDimensionMismatch(computed_quantities.size(), inputs.solution_gradients.size()));
+
+
+    for (unsigned int p = 0; p < inputs.solution_gradients.size(); ++p)
+    {
+
+        AssertDimension(computed_quantities[p].size(), (Tensor<2,2>::n_independent_components));
+
+
+        double dux_dx = inputs.solution_gradients[p][0][0]; //  dux_dx = dux/dx --> derivative of ux with respect to x
+        double dux_dy = inputs.solution_gradients[p][0][1];
+        double duy_dx = inputs.solution_gradients[p][1][0];
+        double duy_dy = inputs.solution_gradients[p][1][1];
+
+        double exx = dux_dx;
+        double eyy = duy_dy;
+        double exy = 0.5*(dux_dy+duy_dx);
+        double eyx = exy;
+
+        
+        computed_quantities[p][Tensor<2,2>::component_to_unrolled_index(TableIndices<2>(0,0))]=exx;
+        computed_quantities[p][Tensor<2,2>::component_to_unrolled_index(TableIndices<2>(0,1))]=exy;
+        computed_quantities[p][Tensor<2,2>::component_to_unrolled_index(TableIndices<2>(1,0))]=eyx;
+        computed_quantities[p][Tensor<2,2>::component_to_unrolled_index(TableIndices<2>(1,1))]=eyy;
+
+
+    }
+
+}
+//
+// Created by vijay on 6/3/25.
+//
+
+#include "stress_post_processor.h"
+
+StressPostProcessor::StressPostProcessor()
+    :
+    DataPostprocessorTensor<2>("stress_tensor",update_gradients|update_values)
+{ }
+
+void StressPostProcessor::evaluate_vector_field(const DataPostprocessorInputs::Vector<2> &inputs,
+                                                            std::vector<Vector<double> > &computed_quantities) const
+{
+    Assert(computed_quantities.size() == inputs.solution_gradients.size(),
+        ExcDimensionMismatch(computed_quantities.size(), inputs.solution_gradients.size()));
+
+
+    for (unsigned int p = 0; p < inputs.solution_gradients.size(); ++p)
+    {
+
+        AssertDimension(computed_quantities[p].size(), (Tensor<2,2>::n_independent_components));
+
+
+        double dux_dx = inputs.solution_gradients[p][0][0]; //  dux_dx = dux/dx --> derivative of ux with respect to x
+        double dux_dy = inputs.solution_gradients[p][0][1];
+        double duy_dx = inputs.solution_gradients[p][1][0];
+        double duy_dy = inputs.solution_gradients[p][1][1];
+
+        double exx = dux_dx;
+        double eyy = duy_dy;
+        double exy = 0.5*(dux_dy+duy_dx);
+
+        double sxx = lambda*(dux_dx+duy_dy) + mu*(dux_dx+dux_dx);
+        double sxy = mu*(dux_dy + duy_dx);
+        double syx = sxy;
+        double syy = lambda*(dux_dx+duy_dy) + mu*(duy_dy+duy_dy);
+
+        computed_quantities[p][Tensor<2,2>::component_to_unrolled_index(TableIndices<2>(0,0))]=sxx;
+        computed_quantities[p][Tensor<2,2>::component_to_unrolled_index(TableIndices<2>(0,1))]=sxy;
+        computed_quantities[p][Tensor<2,2>::component_to_unrolled_index(TableIndices<2>(1,0))]=syx;
+        computed_quantities[p][Tensor<2,2>::component_to_unrolled_index(TableIndices<2>(1,1))]=syy;
+
+
+    }
+
+}
+
+
+#include "Elasticity.h"
+   
+
+void Elasticity::u_assemble_system(double boundary_value)
+{
+    //std::cout << "Assembling for u is started" << std::endl;
+
+    //  Reinitialize the system matrix and RHS for each boundary condition
+    u_system_matrix = 0;
+    u_system_rhs = 0;
+
+    QGauss<2> quadrature_formula(fe.degree + 1);
+    FEValues<2> fe_values(fe,
+                          quadrature_formula,
+                          update_values | update_gradients | update_JxW_values | update_quadrature_points);
+
+    FEValues<2> phi_fe_values(phi_fe,
+                          quadrature_formula,
+                          update_values | update_gradients | update_JxW_values | update_quadrature_points);
+
+
+    const unsigned int dofs_per_cell = fe.n_dofs_per_cell();
+
+    const unsigned int n_q_points = quadrature_formula.size();
+
+    FullMatrix<double> cell_matrix(dofs_per_cell, dofs_per_cell);
+    Vector<double>     cell_rhs(dofs_per_cell);
+
+    std::vector<types::global_dof_index> local_dof_indices(dofs_per_cell);
+
+    std::vector<double> gp_phi_new_solution(n_q_points);
+
+     FEValuesExtractors::Scalar ux(0);
+     FEValuesExtractors::Scalar uy(1);
+
+     std::vector<Tensor<1, 2>> u_grad(n_q_points);
+     std::vector<Tensor<1, 2>> v_grad(n_q_points);
+
+     SymmetricTensor<2, 2> strains;
+
+    // typename DoFHandler<2>::active_cell_iterator cell2 = phi_dof_handler.begin_active();
+
+    for (const auto &cell : dof_handler.active_cell_iterators())
+    {
+
+        cell_matrix = 0;
+        cell_rhs    = 0;
+
+        // Find corresponding elastic cell (same triangulation, different DoFHandler)
+        const DoFHandler<2>::active_cell_iterator phi_cell =
+            Triangulation<2>::active_cell_iterator(cell)
+                ->as_dof_handler_iterator(phi_dof_handler);
+
+
+        fe_values.reinit(cell);
+        phi_fe_values.reinit(phi_cell);
+
+        phi_fe_values.get_function_values(phi_new_solution, gp_phi_new_solution);
+
+        fe_values[ux].get_function_gradients(u_new_solution, u_grad);
+        fe_values[uy].get_function_gradients(u_new_solution, v_grad);
+
+        for (const unsigned int q_index : fe_values.quadrature_point_indices())
+        {
+            auto gp_phi = gp_phi_new_solution[q_index];
+
+            // Imposing the phi constraint
+
+            double exx = u_grad[q_index][0];
+            double eyy = v_grad[q_index][1];
+            double exy = 0.5 * (u_grad[q_index][1] + v_grad[q_index][0]);
+
+            strains[0][0] = exx;
+            strains[0][1] = exy;
+            strains[1][0] = exy;
+            strains[1][1] = eyy;
+
+            double tr_strain = trace(strains);
+
+            double Mac_tr_strain_plus  = (tr_strain > 0.0) ? tr_strain : 0.0;
+            double Mac_tr_strain_minus = (tr_strain < 0.0) ? tr_strain : 0.0;
+
+            std::array<double,2> Principal_Strains = eigenvalues(strains);
+
+            double Mac_principal_strain_1 = (Principal_Strains[0] > 0.0) ? Principal_Strains[0] : 0.0;
+            double Mac_principal_strain_2 = (Principal_Strains[1] > 0.0) ? Principal_Strains[1] : 0.0;
+
+            double Min_principal_strain_1 = (Principal_Strains[0] < 0.0) ? Principal_Strains[0] : 0.0;
+            double Min_principal_strain_2 = (Principal_Strains[1] < 0.0) ? Principal_Strains[1] : 0.0;
+
+            double tr_sqr_Mac_principal = std::pow(Mac_principal_strain_1, 2.0)
+                                        + std::pow(Mac_principal_strain_2, 2.0);
+
+            double tr_sqr_Min_principal = std::pow(Min_principal_strain_1, 2.0)
+                                        + std::pow(Min_principal_strain_2, 2.0);
+
+            double strain_energy_density_plus  = 0.5 * lambda * std::pow(Mac_tr_strain_plus, 2.0)
+                                         + mu * tr_sqr_Mac_principal;
+
+            double strain_energy_density_minus = 0.5 * lambda * std::pow(Mac_tr_strain_minus, 2.0)
+                                         + mu * tr_sqr_Min_principal;
+
+            if (strain_energy_density_plus < strain_energy_density_minus)
+            {
+
+                gp_phi = 0;
+            }
+
+
+            for (const unsigned int i : fe_values.dof_indices())
+            {
+
+                
+                // If it doesn't work out try the below code for getting gradients and also try using auto instead of double
+                
+                double N_wx_i_x = fe_values[ux].gradient(i, q_index)[0];
+                double N_wx_i_y = fe_values[ux].gradient(i, q_index)[1];
+                double N_wy_i_x = fe_values[uy].gradient(i, q_index)[0];
+                double N_wy_i_y = fe_values[uy].gradient(i, q_index)[1];
+
+                cell_rhs(i) += 0;
+
+
+               for (const unsigned int j : fe_values.dof_indices())
+                {
+
+                    
+                // If it doesn't work out try the below code for getting gradient and also use auto instead of double.
+                    
+                    double N_ux_j_x = fe_values[ux].gradient(j, q_index)[0];
+                    double N_ux_j_y = fe_values[ux].gradient(j, q_index)[1];
+                    double N_uy_j_x = fe_values[uy].gradient(j, q_index)[0];
+                    double N_uy_j_y = fe_values[uy].gradient(j, q_index)[1];
+                    
+
+                   double  Aij = (lambda * N_wx_i_x * N_ux_j_x) + (mu * (N_wx_i_x*N_ux_j_x + N_wx_i_x*N_ux_j_x + N_wx_i_y*N_ux_j_y));
+                   double  Bij = (lambda * N_wx_i_x * N_uy_j_y) + (mu * N_wx_i_y * N_uy_j_x);
+                   double  Cij = (lambda * N_wy_i_y * N_ux_j_x) + ( mu * N_wy_i_x * N_ux_j_y );
+                   double  Dij = (lambda * N_wy_i_y  * N_uy_j_y) + mu * ( N_wy_i_x*N_uy_j_x + N_wy_i_y*N_uy_j_y + N_wy_i_y*N_uy_j_y );
+
+                   cell_matrix(i, j) += (((1-gp_phi)*(1-gp_phi))* ( Aij + Bij + Cij + Dij )) * fe_values.JxW(q_index);
+                   //cell_matrix(i, j) += ( (1-(0))* ( Aij + Bij + Cij + Dij )) * fe_values.JxW(q_index);
+
+                }
+            }
+        }
+        cell->get_dof_indices(local_dof_indices);
+
+        for (const unsigned int i : fe_values.dof_indices())
+            for (const unsigned int j : fe_values.dof_indices())
+                u_system_matrix.add(local_dof_indices[i],
+                                  local_dof_indices[j],
+                                  cell_matrix(i, j));
+
+        for (const unsigned int i : fe_values.dof_indices())
+            u_system_rhs(local_dof_indices[i]) += cell_rhs(i);
+
+
+    }
+
+    ComponentMask ux_mask = fe.component_mask(ux);
+    ComponentMask uy_mask = fe.component_mask(uy);
+
+    std::map<types::global_dof_index, double> boundary_values;
+
+// Applying the vertical displacement on the top boundary(boundary indicator 2) of domain and remaining boundaries traction free
+    std::cout << "Applying boundary conditions for u is started" << std::endl;
+    VectorTools::interpolate_boundary_values(dof_handler,
+                                             1,
+                                             Functions::ZeroFunction<2>(2), 
+                                             boundary_values,
+                                             ux_mask); //A mask that indicates which components of the solution vector should have the boundary condition applied
+
+    VectorTools::interpolate_boundary_values(dof_handler,
+                                             1,
+                                             Functions::ZeroFunction<2>(2), 
+                                             boundary_values,
+                                             uy_mask); //A mask that indicates which components of the solution vector should have the boundary condition applied
+
+
+    VectorTools::interpolate_boundary_values(dof_handler,
+                                             2,
+                                             Functions::ConstantFunction<2>(boundary_value,2), // <2> -- 2d problem (1.0e-5 --> boundayr value, 2 --> no of dof)
+                                             boundary_values,
+                                             uy_mask); //A mask that indicates which components of the solution vector should have the boundary condition applied
+  /*  VectorTools::interpolate_boundary_values(dof_handler,
+                                             2,
+                                             Functions::ZeroFunction<2>(2), 
+                                             boundary_values,
+                                             ux_mask);  //A mask that indicates which components of the solution vector should have the boundary condition applied  */
+
+
+                                             
+    MatrixTools::apply_boundary_values(boundary_values,
+                                       u_system_matrix,
+                                       u_solution,
+                                       u_system_rhs);
+
+    std::cout << "Applying boundary conditions for u is finished" << std::endl;
+
+    std::cout << "Assembling for u is finished" << std::endl;
+}
+
+
+
+
+#include "stress_post_processor.h"
+//#include "sed_data_post_processor.h"
+#include "vector_post_processor.h"
+
+#include "Elasticity.h"
+
+
+void Elasticity::u_output_results(const std::string &filename) const
+{
+
+    //StressPostProcessor stress_tensor;
+    //SEDDataPostProcessor sed_data_post_processor;
+    //VectorPostProcessor solution1;
+
+    std::cout << "output  for u is started" << std::endl;
+
+    DataOut<2> data_out;
+    data_out.attach_dof_handler(dof_handler);
+
+
+    std::vector<std::string> u_solution_names;
+    u_solution_names.emplace_back("x_displacement");
+    u_solution_names.emplace_back("y_displacement");
+    data_out.add_data_vector(u_solution, u_solution_names);
+    //data_out.add_data_vector(u_new_solution,stress_tensor);
+    //data_out.add_data_vector(u_new_solution,sed_data_post_processor);
+   // data_out.add_data_vector(u_new_solution,solution1);
+
+    data_out.build_patches();
+    std::ofstream output(filename);
+    data_out.write_vtu(output);
+
+    std::cout << "output  for u is finished" << std::endl;
+}
+
+//
+// Created by vijay on 23/2/25.
+//
+
+#include "Elasticity.h"  
+
+void Elasticity::update_qph()
+{
+
+	FEValues<2> phi_fe_values(phi_fe,
+					  quadrature_formula,
+					  update_values | update_gradients | update_JxW_values
+					  | update_quadrature_points);
+
+    const unsigned int n_q_points    = quadrature_formula.size();
+
+	for (const auto &cell : phi_dof_handler.active_cell_iterators())
+	{
+		const std::vector<std::shared_ptr<Q_Data>> qp_data =
+            quadrature_point_history_field.get_data(cell);
+
+		for (unsigned int q_index = 0; q_index < qp_data.size(); ++q_index)
+            qp_data[q_index]->value_H = qp_data[q_index]->value_H_new;
+	}
+}
+//
+// Created by vijay on 23/2/25.
+//
+
+#include "Elasticity.h"
+
+void Elasticity::update_qph()
+{
+
+    FEValues<2> fe_values(fe,
+                          quadrature_formula,
+                          update_values | update_gradients |
+                          update_quadrature_points | update_JxW_values);
+
+    const unsigned int n_q_points    = quadrature_formula.size();
+
+    std::vector<Tensor<1,2>> u_grad(n_q_points); // we are forming a vector (vertical array) whose elements are vector i.e. ux,x ux,y
+    std::vector<Tensor<1,2>> v_grad(n_q_points); // Every element of the vector (vertical array) is a vector (2 components)
+
+
+    FEValuesExtractors::Scalar u(0);
+    FEValuesExtractors::Scalar v(1);
+
+    SymmetricTensor<2,2> strains;
+    double Mac_first_principal_strain;
+    double Mac_second_principal_strain;
+    double Mac_tr_strain;
+    double tr_sqr_Mac_principal_strain;
+
+    for (const auto &cell : dof_handler.active_cell_iterators())
+    {
+
+        fe_values.reinit(cell);
+        history *local_quadrature_points_history = reinterpret_cast<history *>(cell->user_pointer());
+
+        fe_values[u].get_function_gradients(u_new_solution, u_grad);
+        fe_values[v].get_function_gradients(u_new_solution, v_grad);
+
+        for (unsigned int q = 0; q < n_q_points; ++q) {
+            // Calculating the components of strain tensor
+
+            double exx = u_grad[q][0];
+            double eyy = v_grad[q][1];
+            double exy = 0.5 * (u_grad[q][1] + v_grad[q][0]);
+            strains[0][0] = exx;
+            strains[0][1] = exy;
+            strains[1][0] = exy;
+            strains[1][1] = eyy;
+            double tr_strain = trace(strains);
+            Mac_tr_strain = tr_strain > 0 ? tr_strain : 0;
+            std::array<double,2> Principal_Strains = eigenvalues(strains);
+            Mac_first_principal_strain = (Principal_Strains[0] > 0) ? Principal_Strains[0] : 0;
+            Mac_second_principal_strain = (Principal_Strains[1] > 0) ? Principal_Strains[1] : 0;
+            tr_sqr_Mac_principal_strain = std::pow(Mac_first_principal_strain,2) + std::pow(Mac_second_principal_strain,2);
+            // Calculating strain energy density
+            double strain_energy_density = 0.5*lambda*std::pow(Mac_tr_strain,2)+mu*tr_sqr_Mac_principal_strain;
+            if (strain_energy_density > local_quadrature_points_history[q].history_variable) {
+                local_quadrature_points_history[q].history_variable = strain_energy_density;
+            }
+
+        }
+
+    }
+
+}
+
+
+#include "Elasticity.h"
+
+
+void Elasticity::u_solve()
+{
+    std::cout << "Solving for u is started" << std::endl;
+
+  /* commetnting
+
+   SolverControl            solver_control(100000, 1e-6 * u_system_rhs.l2_norm());
+   SolverCG<Vector<double>> solver(solver_control);
+    solver.solve(u_system_matrix, u_solution, u_system_rhs, PreconditionIdentity());
+    std::cout << solver_control.last_step()
+            << " CG iterations needed to obtain convergence." << std::endl;
+
+   ens here */
+  // If it doesn't work out try below solver
+    
+   SparseDirectUMFPACK A_direct;
+    A_direct.initialize(u_system_matrix);
+    A_direct.vmult(u_solution, u_system_rhs);
+
+    std::cout << "Solving for u is finished" << std::endl;
+    
+}
+
+//
+// Created by vijay on 6/3/25.
+//
+
+#include "vector_post_processor.h"
+
+VectorPostProcessor::VectorPostProcessor()
+    :
+    DataPostprocessorVector<2>("solution1",update_values )
+{}
+
+void VectorPostProcessor::evaluate_vector_field(const DataPostprocessorInputs::Vector<2> &inputs,
+                                                std::vector<Vector<double> > &computed_quantities) const
+{
+
+    Assert(computed_quantities.size() == inputs.solution_values.size(),
+            ExcDimensionMismatch (computed_quantities.size(), inputs.solution_values.size()));
+
+
+
+
+    for (unsigned int p=0;p<inputs.solution_values.size();++p)
+    {
+        AssertDimension (computed_quantities[p].size(),2);
+
+        double ux_val=inputs.solution_values[p][0];
+        double uy_val=inputs.solution_values[p][1];
+
+        computed_quantities[p][0]=ux_val;
+        computed_quantities[p][1]=uy_val;
+    }
+
+}

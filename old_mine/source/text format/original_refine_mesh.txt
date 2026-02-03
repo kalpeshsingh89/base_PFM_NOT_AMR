@@ -1,0 +1,165 @@
+#include "Elasticity.h"
+
+void Elasticity::refine_mesh()
+{
+    // ============================================================
+    // STEP 0: ENFORCE HANGING NODE CONSISTENCY (MANDATORY)
+    // ============================================================
+    {
+        AffineConstraints<double> c_u, c_phi;
+
+        DoFTools::make_hanging_node_constraints(dof_handler, c_u);
+        c_u.close();
+        c_u.distribute(u_solution);
+        c_u.distribute(u_new_solution);
+
+        DoFTools::make_hanging_node_constraints(phi_dof_handler, c_phi);
+        c_phi.close();
+        c_phi.distribute(phi_solution);
+        c_phi.distribute(phi_new_solution);
+    }
+
+    // ============================================================
+    // STEP 1: CLEAR PREVIOUS FLAGS
+    // ============================================================
+    triangulation.clear_user_flags();
+    for (auto &cell : triangulation.active_cell_iterators())
+    {
+        cell->clear_refine_flag();
+        cell->clear_coarsen_flag();
+    }
+
+    // ============================================================
+    // STEP 2: PHASE-FIELD FRONT PARAMETERS (DO NOT RANDOMLY TUNE)
+    // ============================================================
+    //const double phi_front_low  = 0.15;
+    //const double phi_front_high = 0.85;
+
+    const double grad_phi_threshold = 0.5 / lo;   // nondimensional
+    const double h_refine = lo / 4.0;
+    const double h_coarsen = lo / 2.0;
+
+    // ============================================================
+    // STEP 3: FEValues FOR φ AND ∇φ
+    // ============================================================
+    FEValues<2> phi_fe_values(phi_fe,
+                              quadrature_formula,
+                              update_values | update_gradients);
+
+    const unsigned int n_q = quadrature_formula.size();
+    std::vector<double> phi_q(n_q);
+    std::vector<Tensor<1,2>> grad_phi_q(n_q);
+
+    // ============================================================
+    // STEP 4: MARK CELLS (FRONT-TRACKING LOGIC)
+    // ============================================================
+    for (const auto &cell : phi_dof_handler.active_cell_iterators())
+    {
+        phi_fe_values.reinit(cell);
+        phi_fe_values.get_function_values(phi_solution, phi_q);
+        phi_fe_values.get_function_gradients(phi_solution, grad_phi_q);
+
+        bool near_front = false;
+        bool cracked    = false;
+
+        for (unsigned int q = 0; q < n_q; ++q)
+        {
+            if (grad_phi_q[q].norm() * lo > grad_phi_threshold * lo)
+                near_front = true;
+
+            if (phi_q[q] > 0.95)
+                cracked = true;
+        }
+
+        const double h = cell->minimum_vertex_distance();
+
+        // ---- REFINE: resolve crack front ----
+        if (near_front && h > h_refine)
+        {
+            cell->set_refine_flag();
+        }
+
+        // ---- COARSEN: only far away & unbroken ----
+        else if (!near_front && !cracked && h < h_coarsen)
+        {
+            cell->set_coarsen_flag();
+        }
+    }
+
+    // ============================================================
+    // STEP 5: PREPARE SOLUTION TRANSFER (ALL FIELDS)
+    // ============================================================
+    triangulation.prepare_coarsening_and_refinement();
+
+    SolutionTransfer<2, Vector<double>> u_transfer(dof_handler);
+    SolutionTransfer<2, Vector<double>> phi_transfer(phi_dof_handler);
+
+    std::vector<const Vector<double>*> u_in =
+        {&u_solution, &u_new_solution};
+    std::vector<const Vector<double>*> phi_in =
+        {&phi_solution, &phi_new_solution};
+
+    u_transfer.prepare_for_coarsening_and_refinement(u_in);
+    phi_transfer.prepare_for_coarsening_and_refinement(phi_in);
+
+    // ============================================================
+    // STEP 6: EXECUTE AMR
+    // ============================================================
+    triangulation.execute_coarsening_and_refinement();
+
+    // ============================================================
+    // STEP 7: REBUILD SYSTEM
+    // ============================================================
+    setup_system();
+
+    // ============================================================
+    // STEP 8: REBUILD CONSTRAINTS
+    // ============================================================
+    AffineConstraints<double> c_u, c_phi;
+
+    DoFTools::make_hanging_node_constraints(dof_handler, c_u);
+    c_u.close();
+
+    DoFTools::make_hanging_node_constraints(phi_dof_handler, c_phi);
+    c_phi.close();
+
+    // ============================================================
+    // STEP 9: INTERPOLATE SOLUTIONS
+    // ============================================================
+    Vector<double> u_sol(dof_handler.n_dofs());
+    Vector<double> u_new(dof_handler.n_dofs());
+    Vector<double> phi_sol(phi_dof_handler.n_dofs());
+    Vector<double> phi_new(phi_dof_handler.n_dofs());
+
+    std::vector<Vector<double>*> u_out = {&u_sol, &u_new};
+    std::vector<Vector<double>*> phi_out = {&phi_sol, &phi_new};
+
+    u_transfer.interpolate(u_out);
+    phi_transfer.interpolate(phi_out);
+
+    c_u.distribute(u_sol);
+    c_u.distribute(u_new);
+    c_phi.distribute(phi_sol);
+    c_phi.distribute(phi_new);
+
+    u_solution     = u_sol;
+    u_new_solution = u_new;
+    phi_solution   = phi_sol;
+    phi_new_solution = phi_new;
+
+    // ============================================================
+    // STEP 10: REINITIALIZE QUADRATURE HISTORY (SAFE)
+    // ============================================================
+    set_up_qph();
+    update_qph();
+
+    // ============================================================
+    // STEP 11: SYNC STAGGERED STATE
+    // ============================================================
+    u_old_solution   = u_solution;
+    phi_old_solution = phi_solution;
+
+    std::cout << ">>> AMR complete | DoFs = "
+            << dof_handler.n_dofs() << std::endl;
+
+}
